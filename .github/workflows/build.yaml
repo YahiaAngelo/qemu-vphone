@@ -42,6 +42,9 @@ jobs:
           PKG_CONFIG_PATH=/usr/local/lib64/pkgconfig ../configure --target-list=aarch64-softmmu,x86_64-softmmu --disable-guest-agent --enable-slirp --enable-lzfse --enable-nettle --enable-gnutls --disable-werror
           make -j$(nproc)
 
+      - name: Test virtual battery
+        run: python3 tests/monitor/test-vmapple-power-source.py build/qemu-system-aarch64
+
   build_macos:
     name: macOS Build
     runs-on: macos-26

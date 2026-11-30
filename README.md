@@ -37,6 +37,27 @@ existing 25.46 divisor for guest compatibility, rather than the physical
 25.4 mm per inch.
 The window-only `resolution=...@ppi` option keeps its existing behavior.
 
+## Virtual iPhone battery
+
+The vphone-linux launcher accepts an optional battery device at startup. With
+no device properties, iOS sees a full battery on AC.
+
+```sh
+./run-vphone.sh /path/to/vm -device vmapple-power-source-pci
+```
+
+To mirror a Linux laptop, supply both its battery and AC adapter directories
+under `/sys/class/power_supply`. On an Apple Silicon Mac, these are typically
+`macsmc-battery` and `macsmc-ac`.
+
+```sh
+./run-vphone.sh /path/to/vm -device vmapple-power-source-pci,host-battery=/sys/class/power_supply/macsmc-battery,host-ac=/sys/class/power_supply/macsmc-ac
+```
+
+The device reads `capacity` and `status` from the battery and `online` from the
+adapter. It polls every five seconds while the VM runs. It retains the last
+reading if a supply becomes temporarily unavailable.
+
 ## License
 
 QEMU as a whole is licensed under the GNU General Public License, version 2. The upstream project
