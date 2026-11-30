@@ -12,6 +12,9 @@
 #ifndef HW_VMAPPLE_VMAPPLE_H
 #define HW_VMAPPLE_VMAPPLE_H
 
+/* Apple-specific VirtIO device and PCI product identifier. */
+#define VMAPPLE_VIRTIO_POWER_ID 0x1a07
+
 #define TYPE_VMAPPLE_AES "vmapple-aes"
 
 #define TYPE_VMAPPLE_BDIF "vmapple-bdif"
