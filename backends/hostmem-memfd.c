@@ -13,6 +13,7 @@
 #include "qemu/osdep.h"
 #include "system/hostmem.h"
 #include "qom/object_interfaces.h"
+#include "qemu/host-utils.h"
 #include "qemu/memfd.h"
 #include "qemu/module.h"
 #include "qapi/error.h"
@@ -28,6 +29,7 @@ struct HostMemoryBackendMemfd {
     bool hugetlb;
     uint64_t hugetlbsize;
     bool seal;
+    uint64_t align;
 };
 
 static bool
@@ -61,8 +63,9 @@ have_fd:
     ram_flags = backend->share ? RAM_SHARED : RAM_PRIVATE;
     ram_flags |= backend->reserve ? 0 : RAM_NORESERVE;
     ram_flags |= backend->guest_memfd ? RAM_GUEST_MEMFD : 0;
-    return memory_region_init_ram_from_fd(&backend->mr, OBJECT(backend), name,
-                                          backend->size, ram_flags, fd, 0, errp);
+    return memory_region_init_ram_from_fd_aligned(&backend->mr, OBJECT(backend),
+                                                  name, backend->size, m->align,
+                                                  ram_flags, fd, 0, errp);
 }
 
 static bool
@@ -123,6 +126,40 @@ memfd_backend_set_seal(Object *o, bool value, Error **errp)
 }
 
 static void
+memfd_backend_get_align(Object *o, Visitor *v, const char *name,
+                        void *opaque, Error **errp)
+{
+    HostMemoryBackendMemfd *m = MEMORY_BACKEND_MEMFD(o);
+    uint64_t value = m->align;
+
+    visit_type_size(v, name, &value, errp);
+}
+
+static void
+memfd_backend_set_align(Object *o, Visitor *v, const char *name,
+                        void *opaque, Error **errp)
+{
+    HostMemoryBackend *backend = MEMORY_BACKEND(o);
+    HostMemoryBackendMemfd *m = MEMORY_BACKEND_MEMFD(o);
+    uint64_t value;
+
+    if (host_memory_backend_mr_inited(backend)) {
+        error_setg(errp, "cannot change property value");
+        return;
+    }
+
+    if (!visit_type_size(v, name, &value, errp)) {
+        return;
+    }
+    if (!value || !is_power_of_2(value)) {
+        error_setg(errp, "Property '%s.%s' takes a power of two",
+                   object_get_typename(o), name);
+        return;
+    }
+    m->align = value;
+}
+
+static void
 memfd_backend_instance_init(Object *obj)
 {
     HostMemoryBackendMemfd *m = MEMORY_BACKEND_MEMFD(obj);
@@ -157,6 +194,14 @@ memfd_backend_class_init(ObjectClass *oc, const void *data)
                                    memfd_backend_set_seal);
     object_class_property_set_description(oc, "seal",
                                           "Seal growing & shrinking");
+    object_class_property_add(oc, "align", "int",
+                              memfd_backend_get_align,
+                              memfd_backend_set_align,
+                              NULL, NULL);
+    object_class_property_set_description(
+        oc, "align",
+        "Alignment of the RAM block's host address "
+        "(a power of two; default: the host's page size)");
 }
 
 static const TypeInfo memfd_backend_info = {
