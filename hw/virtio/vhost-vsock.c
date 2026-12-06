@@ -129,7 +129,17 @@ static const VMStateDescription vmstate_virtio_vhost_vsock = {
  * were open on the host side are lost; the guest's listening sockets are not affected.
  * Priority -1: on start this runs before the virtio devices (they start vhost on an open fd), on stop
  * after them (they have stopped it).
+ * If the device cannot be reopened with its CID (the CID taken meanwhile, no file descriptor left), QEMU
+ * exits: a guest without its vsock link is useless to the runner, and an exit is seen at once, where a
+ * silently dead link would only show as vphoned timing out.
  */
+static void G_NORETURN vhost_vsock_detach_fail(VHostVSock *vsock, const char *why)
+{
+    error_report("vhost-vsock: cannot reopen with guest cid %" PRIu64 " after a stop: %s; exiting",
+                 vsock->conf.guest_cid, why);
+    exit(EXIT_FAILURE);
+}
+
 static void vhost_vsock_detach_change(void *opaque, bool running, RunState state)
 {
     VHostVSock *vsock = opaque;
@@ -139,7 +149,11 @@ static void vhost_vsock_detach_change(void *opaque, bool running, RunState state
     int fd, ret;
 
     if (!running) {
-        if (vsock->detached || vhost_dev_is_started(&vvc->vhost_dev)) {
+        if (vsock->detached) {
+            return;
+        }
+        if (vhost_dev_is_started(&vvc->vhost_dev)) {
+            warn_report("vhost-vsock: still started after the VM stopped; /dev/vhost-vsock stays open");
             return;
         }
         vhost_dev_cleanup(&vvc->vhost_dev);     /* closes the fd, zeroes vhost_dev */
@@ -153,26 +167,19 @@ static void vhost_vsock_detach_change(void *opaque, bool running, RunState state
     }
     fd = open("/dev/vhost-vsock", O_RDWR);
     if (fd < 0) {
-        error_report("vhost-vsock: reopen after stop: %s", strerror(errno));
-        return;
+        vhost_vsock_detach_fail(vsock, strerror(errno));
     }
     if (!qemu_set_blocking(fd, false, &err)) {
-        error_report_err(err);
-        close(fd);
-        return;
+        vhost_vsock_detach_fail(vsock, error_get_pretty(err));
     }
     ret = vhost_dev_init(&vvc->vhost_dev, (void *)(uintptr_t)fd, VHOST_BACKEND_TYPE_KERNEL, 0, &err);
     if (ret < 0) {
-        error_report_err(err);
-        vvc->vhost_dev.nvqs = ARRAY_SIZE(vvc->vhost_vqs);
-        vvc->vhost_dev.vqs = vvc->vhost_vqs;
-        return;
+        vhost_vsock_detach_fail(vsock, error_get_pretty(err));
     }
     vsock->detached = false;
     ret = vhost_vsock_set_guest_cid(vdev);
     if (ret < 0) {
-        error_report("vhost-vsock: reopen after stop: unable to set guest cid %" PRIu64 ": %s",
-                     vsock->conf.guest_cid, strerror(-ret));
+        vhost_vsock_detach_fail(vsock, strerror(-ret));
     }
 }
 
