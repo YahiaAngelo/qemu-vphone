@@ -29,6 +29,9 @@ struct VHostVSock {
     /*< private >*/
     VHostVSockCommon parent;
     VHostVSockConf conf;
+    /* VPHONE_VSOCK_DETACH: /dev/vhost-vsock closed while the VM is stopped */
+    VMChangeStateEntry *detach_vmstate;
+    bool detached;
 
     /*< public >*/
 };

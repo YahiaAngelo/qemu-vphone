@@ -20,6 +20,7 @@
 #include "hw/qdev-properties.h"
 #include "hw/virtio/vhost-vsock.h"
 #include "monitor/monitor.h"
+#include "system/runstate.h"
 
 static void vhost_vsock_get_config(VirtIODevice *vdev, uint8_t *config)
 {
@@ -120,6 +121,61 @@ static const VMStateDescription vmstate_virtio_vhost_vsock = {
     .post_load = vhost_vsock_common_post_load,
 };
 
+/*
+ * VPHONE_VSOCK_DETACH=1: close /dev/vhost-vsock whenever the VM stops and open it again when it runs.
+ * The kernel's vhost state cannot be checkpointed by CRIU; with the VM stopped (QMP "stop") the vrings'
+ * positions already live in QEMU (vhost_dev_stop saved them), so the process holds no vhost fd and can be
+ * dumped, and after the restore QMP "cont" reopens the device with the same guest CID. Connections that
+ * were open on the host side are lost; the guest's listening sockets are not affected.
+ * Priority -1: on start this runs before the virtio devices (they start vhost on an open fd), on stop
+ * after them (they have stopped it).
+ */
+static void vhost_vsock_detach_change(void *opaque, bool running, RunState state)
+{
+    VHostVSock *vsock = opaque;
+    VHostVSockCommon *vvc = VHOST_VSOCK_COMMON(vsock);
+    VirtIODevice *vdev = VIRTIO_DEVICE(vsock);
+    Error *err = NULL;
+    int fd, ret;
+
+    if (!running) {
+        if (vsock->detached || vhost_dev_is_started(&vvc->vhost_dev)) {
+            return;
+        }
+        vhost_dev_cleanup(&vvc->vhost_dev);     /* closes the fd, zeroes vhost_dev */
+        vvc->vhost_dev.nvqs = ARRAY_SIZE(vvc->vhost_vqs);
+        vvc->vhost_dev.vqs = vvc->vhost_vqs;
+        vsock->detached = true;
+        return;
+    }
+    if (!vsock->detached) {
+        return;
+    }
+    fd = open("/dev/vhost-vsock", O_RDWR);
+    if (fd < 0) {
+        error_report("vhost-vsock: reopen after stop: %s", strerror(errno));
+        return;
+    }
+    if (!qemu_set_blocking(fd, false, &err)) {
+        error_report_err(err);
+        close(fd);
+        return;
+    }
+    ret = vhost_dev_init(&vvc->vhost_dev, (void *)(uintptr_t)fd, VHOST_BACKEND_TYPE_KERNEL, 0, &err);
+    if (ret < 0) {
+        error_report_err(err);
+        vvc->vhost_dev.nvqs = ARRAY_SIZE(vvc->vhost_vqs);
+        vvc->vhost_dev.vqs = vvc->vhost_vqs;
+        return;
+    }
+    vsock->detached = false;
+    ret = vhost_vsock_set_guest_cid(vdev);
+    if (ret < 0) {
+        error_report("vhost-vsock: reopen after stop: unable to set guest cid %" PRIu64 ": %s",
+                     vsock->conf.guest_cid, strerror(-ret));
+    }
+}
+
 static void vhost_vsock_device_realize(DeviceState *dev, Error **errp)
 {
     ERRP_GUARD();
@@ -181,6 +237,10 @@ static void vhost_vsock_device_realize(DeviceState *dev, Error **errp)
         goto err_vhost_dev;
     }
 
+    if (g_strcmp0(getenv("VPHONE_VSOCK_DETACH"), "1") == 0) {
+        vsock->detach_vmstate =
+            qemu_add_vm_change_state_handler_prio(vhost_vsock_detach_change, vsock, -1);
+    }
     return;
 
 err_vhost_dev:
@@ -194,11 +254,18 @@ static void vhost_vsock_device_unrealize(DeviceState *dev)
 {
     VHostVSockCommon *vvc = VHOST_VSOCK_COMMON(dev);
     VirtIODevice *vdev = VIRTIO_DEVICE(dev);
+    VHostVSock *vsock = VHOST_VSOCK(dev);
+
+    if (vsock->detach_vmstate) {
+        qemu_del_vm_change_state_handler(vsock->detach_vmstate);
+    }
 
     /* This will stop vhost backend if appropriate. */
     vhost_vsock_set_status(vdev, 0);
 
-    vhost_dev_cleanup(&vvc->vhost_dev);
+    if (!vsock->detached) {
+        vhost_dev_cleanup(&vvc->vhost_dev);
+    }
     vhost_vsock_common_unrealize(vdev);
 }
 
