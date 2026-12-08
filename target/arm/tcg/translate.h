@@ -23,6 +23,13 @@ typedef struct DisasLabel {
 
 typedef struct DisasContext {
     DisasContextBase base;
+    /* vphone-linux VPHONE_LONG_TB: side exits, emitted after the TB's end. */
+    int vphone_nside;
+    struct {
+        DisasLabel l;
+        target_ulong pc_curr;
+        int64_t diff;
+    } vphone_side[TB_JMP_SIDE_SLOTS];
     const ARMISARegisters *isar;
 
     /* The address of the current instruction being translated. */

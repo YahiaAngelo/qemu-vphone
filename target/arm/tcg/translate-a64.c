@@ -2134,9 +2134,84 @@ static inline void gen_check_sp_alignment(DisasContext *s)
  * match up with those in the manual.
  */
 
+/*
+ * vphone-linux: longer TBs. A TB normally ends at every branch, about 4.6
+ * instructions here, so guest registers go to memory and back that often.
+ * VPHONE_LONG_TB=<n> (0, the default: off; at most TB_JMP_SIDE_SLOTS) lets a
+ * TB go on past up to n forward conditional branches: the taken way is a
+ * side exit with a link slot of its own, put after the TB's end, so registers
+ * stay where they are on the way that goes on. With it a forward B within the
+ * page is followed too (VPHONE_LONG_TB_FOLLOW=0: not); the TB then covers the
+ * code it skipped, which only makes an invalidation wider.
+ * A backward branch ends the TB as before: it is a loop, usually taken, and
+ * the TB's start is where interrupts are noticed.
+ */
+static int vphone_long_tb(DisasContext *s)
+{
+    static int max = -1;
+
+    if (unlikely(max < 0)) {
+        const char *e = getenv("VPHONE_LONG_TB");
+        int n = e && *e ? atoi(e) : 0;
+        max = MIN(MAX(n, 0), TB_JMP_SIDE_SLOTS);
+    }
+    if (!max || s->ss_active || vphone_ab("long_tb_off") ||
+        (tb_cflags(s->base.tb) & (CF_USE_ICOUNT | CF_NO_GOTO_TB | CF_COUNT_MASK))) {
+        return 0;
+    }
+    return max;
+}
+
+/* A conditional branch to pc_curr + @diff: may the TB go on after it? */
+static bool vphone_side_exit_ok(DisasContext *s, int64_t diff)
+{
+    return diff > 4 && s->vphone_nside < vphone_long_tb(s);
+}
+
+/* The branch to @l has been emitted: keep its exit for the end of the TB. */
+static void vphone_side_exit(DisasContext *s, DisasLabel l, int64_t diff)
+{
+    int i = s->vphone_nside++;
+
+    s->vphone_side[i].l = l;
+    s->vphone_side[i].pc_curr = s->pc_curr;
+    s->vphone_side[i].diff = diff;
+}
+
+static void vphone_gen_side_exits(DisasContext *s)
+{
+    for (int i = 0; i < s->vphone_nside; i++) {
+        set_disas_label(s, s->vphone_side[i].l);
+        s->pc_curr = s->vphone_side[i].pc_curr;
+        gen_goto_tb(s, 2 + i, s->vphone_side[i].diff);
+    }
+}
+
+static bool vphone_follow_b(DisasContext *s, int64_t diff)
+{
+    static int on = -1;
+
+    if (unlikely(on < 0)) {
+        const char *e = getenv("VPHONE_LONG_TB_FOLLOW");
+        on = !(e && *e == '0');
+    }
+    if (!on || diff < 4 || !vphone_long_tb(s) ||
+        !translator_is_same_page(&s->base, s->pc_curr + diff) ||
+        s->base.max_insns - (diff / 4 - 1) <= s->base.num_insns) {
+        return false;
+    }
+    /* max_insns keeps the TB within its page: take off what is skipped. */
+    s->base.max_insns -= diff / 4 - 1;
+    s->base.pc_next = s->pc_curr + diff;
+    return true;
+}
+
 static bool trans_B(DisasContext *s, arg_i *a)
 {
     reset_btype(s);
+    if (vphone_follow_b(s, a->imm)) {
+        return true;
+    }
     gen_goto_tb(s, 0, a->imm);
     return true;
 }
@@ -2163,6 +2238,10 @@ static bool trans_CBZ(DisasContext *s, arg_cbz *a)
     match = gen_disas_label(s);
     tcg_gen_brcondi_i64(a->nz ? TCG_COND_NE : TCG_COND_EQ,
                         tcg_cmp, 0, match.label);
+    if (vphone_side_exit_ok(s, a->imm)) {
+        vphone_side_exit(s, match, a->imm);
+        return true;
+    }
     gen_goto_tb(s, 0, 4);
     set_disas_label(s, match);
     gen_goto_tb(s, 1, a->imm);
@@ -2182,6 +2261,10 @@ static bool trans_TBZ(DisasContext *s, arg_tbz *a)
     match = gen_disas_label(s);
     tcg_gen_brcondi_i64(a->nz ? TCG_COND_NE : TCG_COND_EQ,
                         tcg_cmp, 0, match.label);
+    if (vphone_side_exit_ok(s, a->imm)) {
+        vphone_side_exit(s, match, a->imm);
+        return true;
+    }
     gen_goto_tb(s, 0, 4);
     set_disas_label(s, match);
     gen_goto_tb(s, 1, a->imm);
@@ -2199,6 +2282,10 @@ static bool trans_B_cond(DisasContext *s, arg_B_cond *a)
         /* genuinely conditional branches */
         DisasLabel match = gen_disas_label(s);
         arm_gen_test_cc(a->cond, match.label);
+        if (vphone_side_exit_ok(s, a->imm)) {
+            vphone_side_exit(s, match, a->imm);
+            return true;
+        }
         gen_goto_tb(s, 0, 4);
         set_disas_label(s, match);
         gen_goto_tb(s, 1, a->imm);
@@ -13200,6 +13287,7 @@ static void aarch64_tr_tb_stop(DisasContextBase *dcbase, CPUState *cpu)
             break;
         }
     }
+    vphone_gen_side_exits(dc);
 }
 
 const TranslatorOps aarch64_translator_ops = {
