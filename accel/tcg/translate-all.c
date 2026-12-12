@@ -426,6 +426,7 @@ static TranslationBlock *tb_gen_code_inner(CPUState *cpu, TCGTBCPUState s)
             qemu_log_mask(CPU_LOG_TB_OP | CPU_LOG_TB_OP_OPT,
                           "Restarting code generation for "
                           "code_gen_buffer overflow\n");
+            tcg_tb_alloc_overflowed();
             tb_unlock_pages(tb);
             tcg_ctx->gen_tb = NULL;
             goto buffer_overflow;
@@ -478,6 +479,7 @@ static TranslationBlock *tb_gen_code_inner(CPUState *cpu, TCGTBCPUState s)
 
     search_size = encode_search(tb, (void *)gen_code_buf + gen_code_size);
     if (unlikely(search_size < 0)) {
+        tcg_tb_alloc_overflowed();
         tb_unlock_pages(tb);
         goto buffer_overflow;
     }
@@ -616,12 +618,9 @@ static TranslationBlock *tb_gen_code_inner(CPUState *cpu, TCGTBCPUState s)
 
     /* if the TB already exists, discard what we just translated */
     if (unlikely(existing_tb != tb)) {
-        uintptr_t orig_aligned = (uintptr_t)gen_code_buf;
-
         vphone_ev(VEV_TB_RACE);
 
-        orig_aligned -= ROUND_UP(sizeof(*tb), qemu_icache_linesize);
-        qatomic_set(&tcg_ctx->code_gen_ptr, (void *)orig_aligned);
+        tcg_tb_alloc_undo(tcg_ctx, tb, gen_code_buf);
         tcg_tb_remove(tb);
         return existing_tb;
     }

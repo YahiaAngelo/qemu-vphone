@@ -29,7 +29,11 @@
 
 #ifdef __x86_64__
 # define TCG_TARGET_NB_REGS   32
-# define MAX_CODE_GEN_BUFFER_SIZE  (2 * GiB)
+/*
+ * vphone-linux: a buffer past 2 GiB, the reach of a direct jump. goto_tb then
+ * carries an indirect jump for a destination out of reach (tcg-target.c.inc).
+ */
+# define MAX_CODE_GEN_BUFFER_SIZE  (64 * GiB)
 #else
 # define TCG_TARGET_NB_REGS   24
 # define MAX_CODE_GEN_BUFFER_SIZE  UINT32_MAX

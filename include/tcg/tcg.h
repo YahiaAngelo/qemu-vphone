@@ -642,6 +642,9 @@ static inline bool tcg_op_buf_full(void)
 void *tcg_malloc_internal(TCGContext *s, int size);
 void tcg_pool_reset(TCGContext *s);
 TranslationBlock *tcg_tb_alloc(TCGContext *s);
+void tcg_tb_alloc_overflowed(void);
+void tcg_tb_alloc_undo(TCGContext *s, TranslationBlock *tb, void *code);
+void tcg_tb_arena_reset(void);
 
 void tcg_region_reset_all(void);
 

@@ -2764,6 +2764,17 @@ static void tcg_out_exit_tb(TCGContext *s, uintptr_t a0)
     }
 }
 
+/* vphone-linux: the code buffer is larger than a direct jump reaches. */
+static bool vphone_far_tb(void)
+{
+    static int on = -1;
+
+    if (unlikely(on < 0)) {
+        on = tcg_code_capacity() > (size_t)INT32_MAX;
+    }
+    return on;
+}
+
 static void tcg_out_goto_tb(TCGContext *s, int which)
 {
     /*
@@ -2777,6 +2788,18 @@ static void tcg_out_goto_tb(TCGContext *s, int which)
     tcg_out8(s, OPC_JMP_long); /* jmp im */
     set_jmp_insn_offset(s, which);
     tcg_out32(s, 0);
+    if (vphone_far_tb()) {
+        /*
+         * jmp *slot(%rip), for a destination the jump above cannot reach:
+         * tb_target_set_jmp_target puts the address in the slot and points
+         * the jump here. The slot is a pool constant of its own (its first
+         * value is this address, which no other constant has).
+         */
+        tcg_out_opc(s, OPC_GRP5, 0, 0, 0);
+        tcg_out8(s, EXT5_JMPN_Ev << 3 | 5);
+        new_pool_label(s, (uintptr_t)s->code_ptr, R_386_PC32, s->code_ptr, -4);
+        tcg_out32(s, 0);
+    }
     set_jmp_reset_offset(s, which);
 }
 
@@ -2791,7 +2814,17 @@ void tb_target_set_jmp_target(const TranslationBlock *tb, int n,
 {
     /* patch the branch destination */
     uintptr_t addr = tb->jmp_target_addr[n];
-    qatomic_set((int32_t *)jmp_rw, addr - (jmp_rx + 4));
+    intptr_t disp = addr - (jmp_rx + 4);
+
+    if (unlikely(disp != (int32_t)disp)) {
+        /* Out of reach: through the indirect jump that follows (tcg_out_goto_tb). */
+        uintptr_t stub = jmp_rw + 4;
+        uint64_t *slot = (uint64_t *)(stub + 6 + *(int32_t *)(stub + 2));
+
+        qatomic_set(slot, addr);
+        disp = 0;
+    }
+    qatomic_set((int32_t *)jmp_rw, disp);
     /* no need to flush icache explicitly */
 }
 

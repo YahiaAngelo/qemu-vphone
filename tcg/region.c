@@ -420,6 +420,7 @@ void tcg_region_reset_all(void)
     qemu_mutex_unlock(&region.lock);
 
     tcg_region_tree_reset_all();
+    tcg_tb_arena_reset();
 }
 
 static size_t tcg_n_regions(size_t tb_size, unsigned max_threads)
