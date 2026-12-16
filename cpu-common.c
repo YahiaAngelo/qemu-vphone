@@ -417,33 +417,41 @@ void process_queued_cpu_work(CPUState *cpu)
 }
 
 /*
- * vphone-linux: run @cpu's queued work while the item at the head of its queue is not
- * exclusive, from inside its execution loop (a TLB flush barrier's wait, cputlb.c). Answers
- * false where an exclusive item waits at the head, which only the loop's exit runs.
+ * vphone-linux: run @cpu's queued async work while the item at the head of its queue is
+ * non-exclusive and asynchronous (wi->free), from inside its execution loop (a TLB flush
+ * barrier's wait, cputlb.c). Answers false where an exclusive or synchronous (run_on_cpu)
+ * item waits at the head, which only the BQL-held loop exit runs.
  */
 bool process_queued_cpu_work_nonexclusive(CPUState *cpu)
 {
     struct qemu_work_item *wi;
 
+    /* Fast path: tlb_flush_on_src() polls this in a tight spin loop; avoid
+     * taking work_mutex when empty. */
+    if (QSIMPLEQ_EMPTY_ATOMIC(&cpu->work_list)) {
+        return true;
+    }
+
     qemu_mutex_lock(&cpu->work_mutex);
     while (!QSIMPLEQ_EMPTY(&cpu->work_list)) {
         wi = QSIMPLEQ_FIRST(&cpu->work_list);
-        if (wi->exclusive) {
+        /*
+         * Defer exclusive items and synchronous run_on_cpu() (!wi->free) items
+         * to BQL-held process_queued_cpu_work() so synchronous callbacks and
+         * qemu_work_cond waiters never run without the BQL. No waiter sleeps on
+         * qemu_work_cond for wi->free async items, so no broadcast is needed.
+         */
+        if (wi->exclusive || !wi->free) {
             qemu_mutex_unlock(&cpu->work_mutex);
             return false;
         }
         QSIMPLEQ_REMOVE_HEAD(&cpu->work_list, node);
         qemu_mutex_unlock(&cpu->work_mutex);
         wi->func(cpu, wi->data);
+        g_free(wi);
         qemu_mutex_lock(&cpu->work_mutex);
-        if (wi->free) {
-            g_free(wi);
-        } else {
-            qatomic_store_release(&wi->done, true);
-        }
     }
     qemu_mutex_unlock(&cpu->work_mutex);
-    qemu_cond_broadcast(&qemu_work_cond);
     return true;
 }
 
