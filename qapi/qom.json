@@ -749,13 +749,17 @@
 # @seal: if true, create a sealed-file, which will block further
 #     resizing of the memory (default: true)
 #
+# @align: the alignment of the RAM block's host address (a power of two,
+#     at least the host's page size; default: the host's page size)
+#
 # Since: 2.12
 ##
 { 'struct': 'MemoryBackendMemfdProperties',
   'base': 'MemoryBackendProperties',
   'data': { '*hugetlb': 'bool',
             '*hugetlbsize': 'size',
-            '*seal': 'bool' },
+            '*seal': 'bool',
+            '*align': 'size' },
   'if': 'CONFIG_LINUX' }
 
 ##

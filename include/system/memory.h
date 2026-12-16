@@ -1465,6 +1465,28 @@ bool memory_region_init_ram_from_fd(MemoryRegion *mr,
                                     int fd,
                                     ram_addr_t offset,
                                     Error **errp);
+
+/**
+ * memory_region_init_ram_from_fd_aligned:  Initialize RAM memory region
+ *                                          from a file descriptor, with the
+ *                                          RAM block's base aligned to @align.
+ *
+ * Same as memory_region_init_ram_from_fd, but the host address the block is
+ * mapped at is aligned to @align (a power of two at least the host's page
+ * size).  @align of 0 keeps the host's page size, as
+ * memory_region_init_ram_from_fd does.
+ *
+ * Return: true on success, else false setting @errp with error.
+ */
+bool memory_region_init_ram_from_fd_aligned(MemoryRegion *mr,
+                                            Object *owner,
+                                            const char *name,
+                                            uint64_t size,
+                                            uint64_t align,
+                                            uint32_t ram_flags,
+                                            int fd,
+                                            ram_addr_t offset,
+                                            Error **errp);
 #endif
 
 /**
