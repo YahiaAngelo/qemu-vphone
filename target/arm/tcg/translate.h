@@ -21,6 +21,20 @@ typedef struct DisasLabel {
     target_ulong pc_save;
 } DisasLabel;
 
+typedef enum A64NZCVKind {
+    A64_NZCV_NONE,
+    A64_NZCV_SUB,
+    A64_NZCV_ADD,
+    A64_NZCV_LOGIC,
+} A64NZCVKind;
+
+typedef struct A64NZCV {
+    A64NZCVKind kind;
+    bool sf;
+    TCGv_i64 lhs, rhs, res;
+    TCGv_i32 cf, vf; /* Optional outputs of addsub_cv. */
+} A64NZCV;
+
 typedef struct DisasContext {
     DisasContextBase base;
     /* vphone-linux VPHONE_LONG_TB: side exits, emitted after the TB's end. */
@@ -95,6 +109,9 @@ typedef struct DisasContext {
     int current_el;
     ARMCPRegTable_ptr cp_regs;
     uint64_t features; /* CPU features bits */
+    /* Pending A64 flags never cross an exception or control-flow edge. */
+    bool nzcv_fusion;
+    A64NZCV nzcv;
     bool aarch64;
     bool thumb;
     bool lse2;
