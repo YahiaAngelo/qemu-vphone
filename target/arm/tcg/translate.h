@@ -31,7 +31,9 @@ typedef enum A64NZCVKind {
 typedef struct A64NZCV {
     A64NZCVKind kind;
     bool sf;
+    uint8_t fallback; /* CCMP/CCMN immediate when failed is -1. */
     TCGv_i64 lhs, rhs, res;
+    TCGv_i32 failed;  /* Conditional compare mask, NULL if unconditional. */
     TCGv_i32 cf, vf; /* Optional outputs of addsub_cv. */
 } A64NZCV;
 

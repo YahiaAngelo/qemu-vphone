@@ -1676,6 +1676,8 @@ static void a64_flush_cv(const A64NZCV *f)
     }
 }
 
+static void gen_ccmp_fallback(unsigned nzcv, TCGv_i32 failed, TCGv_i32 mask);
+
 static void a64_flush_nzcv(DisasContext *s)
 {
     A64NZCV *f = &s->nzcv;
@@ -1700,6 +1702,12 @@ static void a64_flush_nzcv(DisasContext *s)
         } else {
             a64_flush_cv(f);
         }
+    }
+    if (f->failed) {
+        TCGv_i32 bit = tcg_temp_new_i32();
+
+        tcg_gen_neg_i32(bit, f->failed);
+        gen_ccmp_fallback(f->fallback, bit, f->failed);
     }
     f->kind = A64_NZCV_NONE;
 }
@@ -1728,8 +1736,11 @@ typedef struct DisasCompare64 {
     TCGv_i64 lhs, rhs;
 } DisasCompare64;
 
-/* Return raw operands at the producer's width, irrespective of the consumer. */
-static bool a64_direct_cc(DisasContext *s, DisasCompare64 *c, int cc)
+/*
+ * Return operands at the producer's width. For CCMP this is the arithmetic
+ * arm only. The caller must also account for the immediate fallback.
+ */
+static bool a64_compare_operands(DisasContext *s, DisasCompare64 *c, int cc)
 {
     A64NZCV *f = &s->nzcv;
 
@@ -1788,6 +1799,43 @@ static bool a64_direct_cc(DisasContext *s, DisasCompare64 *c, int cc)
     return true;
 }
 
+/* Evaluate the condition on the four-bit CCMP immediate at translation time. */
+static bool a64_imm_cc(unsigned nzcv, int cc)
+{
+    bool n = nzcv & 8, z = nzcv & 4, c = nzcv & 2, v = nzcv & 1;
+    bool test[] = { z, c, n, v, c && !z, n == v, n == v && !z };
+
+    return cc >= 14 || (test[cc >> 1] ^ (cc & 1));
+}
+
+/* Return -1 if the condition fails, 0 if it holds. */
+static TCGv_i32 a64_ccmp_mask(const A64NZCV *f, DisasCompare64 *cmp, int cc)
+{
+    TCGCond inv = tcg_invert_cond(cmp->cond);
+    TCGv_i32 mask;
+
+    if (f->sf) {
+        TCGv_i64 t = tcg_temp_new_i64();
+
+        tcg_gen_negsetcond_i64(inv, t, cmp->lhs, cmp->rhs);
+        mask = a64_low32(t);
+    } else {
+        mask = tcg_temp_new_i32();
+        tcg_gen_negsetcond_i32(inv, mask, a64_low32(cmp->lhs),
+                               a64_low32(cmp->rhs));
+    }
+
+    /* Select the constant condition if the preceding CCMP failed. */
+    if (f->failed) {
+        if (a64_imm_cc(f->fallback, cc)) {
+            tcg_gen_andc_i32(mask, mask, f->failed);
+        } else {
+            tcg_gen_or_i32(mask, mask, f->failed);
+        }
+    }
+    return mask;
+}
+
 static TCGv_i64 a64_cmp_extend(TCGCond cond, TCGv_i64 v)
 {
     TCGv_i64 t = tcg_temp_new_i64();
@@ -1804,8 +1852,15 @@ static void a64_test_cc(DisasContext *s, DisasCompare64 *c, int cc)
 {
     DisasCompare c32;
 
-    if (a64_direct_cc(s, c, cc)) {
-        if (!s->nzcv.sf) {
+    if (a64_compare_operands(s, c, cc)) {
+        if (s->nzcv.failed) {
+            TCGv_i32 mask = a64_ccmp_mask(&s->nzcv, c, cc);
+
+            c->cond = TCG_COND_EQ;
+            c->lhs = tcg_temp_new_i64();
+            c->rhs = tcg_constant_i64(0);
+            tcg_gen_extu_i32_i64(c->lhs, mask);
+        } else if (!s->nzcv.sf) {
             c->lhs = a64_cmp_extend(c->cond, c->lhs);
             c->rhs = a64_cmp_extend(c->cond, c->rhs);
         }
@@ -2552,7 +2607,11 @@ static bool trans_B_cond(DisasContext *s, arg_B_cond *a)
         DisasLabel match = gen_disas_label(s);
         DisasCompare64 c;
 
-        if (a64_direct_cc(s, &c, a->cond)) {
+        /* A conditional compare must merge its flags on both exits. */
+        if (s->nzcv.kind != A64_NZCV_NONE && s->nzcv.failed) {
+            a64_flush_nzcv(s);
+        }
+        if (a64_compare_operands(s, &c, a->cond)) {
             bool sf = s->nzcv.sf;
 
             /* Both the fall-through and a queued side exit observe NZCV. */
@@ -11100,26 +11159,38 @@ TRANS_FEAT(SETF16, aa64_condm_4, do_setf, a->rn, 16)
 /* CCMP, CCMN */
 static bool trans_CCMP(DisasContext *s, arg_CCMP *a)
 {
-    TCGv_i32 tcg_t0 = tcg_temp_new_i32();
-    TCGv_i32 tcg_t1 = tcg_temp_new_i32();
-    TCGv_i32 tcg_t2 = tcg_temp_new_i32();
-    TCGv_i64 tcg_tmp = tcg_temp_new_i64();
-    TCGv_i64 tcg_rn, tcg_y;
-    DisasCompare64 cmp;
-    unsigned nzcv;
-    bool has_andc;
+    TCGv_i32 tcg_t0, tcg_t1;
+    TCGv_i64 tcg_tmp, tcg_rn, tcg_y;
+    DisasCompare c;
 
-    /* Set T0 = !COND.  */
-    if (a64_direct_cc(s, &cmp, a->cond)) {
-        a64_setcond(s->nzcv.sf, tcg_invert_cond(cmp.cond), tcg_t0,
-                    cmp.lhs, cmp.rhs);
-        s->nzcv.kind = A64_NZCV_NONE;
-    } else {
-        DisasCompare c;
+    if (s->nzcv_fusion) {
+        DisasCompare64 cmp;
+        TCGv_i32 mask = NULL;
 
-        arm_test_cc(&c, a->cond);
-        tcg_gen_setcondi_i32(tcg_invert_cond(c.cond), tcg_t0, c.value, 0);
+        if (a->cond < 14) {
+            if (a64_compare_operands(s, &cmp, a->cond)) {
+                mask = a64_ccmp_mask(&s->nzcv, &cmp, a->cond);
+            } else {
+                arm_test_cc(&c, a->cond);
+                mask = tcg_temp_new_i32();
+                tcg_gen_negsetcondi_i32(tcg_invert_cond(c.cond), mask,
+                                        c.value, 0);
+            }
+        }
+        tcg_rn = read_cpu_reg(s, a->rn, true);
+        tcg_y = a->imm ? tcg_constant_i64(a->y) : read_cpu_reg(s, a->y, true);
+        a64_defer_nzcv(s, a->op ? A64_NZCV_SUB : A64_NZCV_ADD,
+                       a->sf, 31, tcg_rn, tcg_y);
+        s->nzcv.failed = mask;
+        s->nzcv.fallback = a->nzcv;
+        return true;
     }
+
+    tcg_t0 = tcg_temp_new_i32();
+    tcg_t1 = tcg_temp_new_i32();
+    tcg_tmp = tcg_temp_new_i64();
+    arm_test_cc(&c, a->cond);
+    tcg_gen_setcondi_i32(tcg_invert_cond(c.cond), tcg_t0, c.value, 0);
 
     /* Load the arguments for the new comparison.  */
     if (a->imm) {
@@ -11136,16 +11207,18 @@ static bool trans_CCMP(DisasContext *s, arg_CCMP *a)
         gen_add_CC(a->sf, tcg_tmp, tcg_rn, tcg_y);
     }
 
-    /*
-     * If COND was false, force the flags to #nzcv.  Compute two masks
-     * to help with this: T1 = (COND ? 0 : -1), T2 = (COND ? -1 : 0).
-     * For tcg hosts that support ANDC, we can make do with just T1.
-     * In either case, allow the tcg optimizer to delete any unused mask.
-     */
     tcg_gen_neg_i32(tcg_t1, tcg_t0);
-    tcg_gen_subi_i32(tcg_t2, tcg_t0, 1);
+    gen_ccmp_fallback(a->nzcv, tcg_t0, tcg_t1);
+    return true;
+}
 
-    nzcv = a->nzcv;
+/* T0 is !COND, T1 is its all-bits mask. T2 is only needed without ANDC. */
+static void gen_ccmp_fallback(unsigned nzcv, TCGv_i32 tcg_t0, TCGv_i32 tcg_t1)
+{
+    TCGv_i32 tcg_t2 = tcg_temp_new_i32();
+    bool has_andc;
+
+    tcg_gen_subi_i32(tcg_t2, tcg_t0, 1);
     has_andc = tcg_op_supported(INDEX_op_andc, TCG_TYPE_I32, 0);
     if (nzcv & 8) { /* N */
         tcg_gen_or_i32(cpu_NF, cpu_NF, tcg_t1);
@@ -11183,7 +11256,6 @@ static bool trans_CCMP(DisasContext *s, arg_CCMP *a)
             tcg_gen_and_i32(cpu_VF, cpu_VF, tcg_t2);
         }
     }
-    return true;
 }
 
 static bool trans_CSEL(DisasContext *s, arg_CSEL *a)
