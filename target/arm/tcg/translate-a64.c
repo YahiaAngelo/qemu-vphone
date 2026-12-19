@@ -30,6 +30,7 @@
 
 static TCGv_i64 cpu_X[32];
 static TCGv_i64 cpu_pc;
+static __thread bool a64_ir_opt;
 
 /* Load/store exclusive handling */
 static TCGv_i64 cpu_exclusive_high;
@@ -1676,6 +1677,68 @@ static void a64_flush_cv(const A64NZCV *f)
     }
 }
 
+/*
+ * With a nonnegative immediate, addition can only overflow from
+ * nonnegative to negative, subtraction in the opposite direction.
+ * Only the sign bit of VF is significant.
+ */
+static void a64_flush_imm(A64NZCV *f, int32_t imm)
+{
+    bool sub = f->kind == A64_NZCV_SUB;
+
+    if (!imm) {
+        gen_set_NZ(f->sf, f->lhs);
+        tcg_gen_movi_i32(cpu_CF, sub);
+        tcg_gen_movi_i32(cpu_VF, 0);
+    } else if (f->sf) {
+        TCGv_i64 res = a64_nzcv_result(f);
+        TCGv_i64 v = tcg_temp_new_i64();
+
+        gen_set_NZ64(res);
+        if (sub) {
+            a64_setcond(true, TCG_COND_GEU, cpu_CF, f->lhs, f->rhs);
+            tcg_gen_andc_i64(v, f->lhs, res);
+        } else {
+            a64_setcond(true, TCG_COND_LTU, cpu_CF, res, f->lhs);
+            tcg_gen_andc_i64(v, res, f->lhs);
+        }
+        tcg_gen_extrh_i64_i32(cpu_VF, v);
+    } else {
+        TCGv_i32 lhs = a64_low32(f->lhs);
+
+        if (f->res) {
+            tcg_gen_extrl_i64_i32(cpu_NF, f->res);
+        } else {
+            tcg_gen_addi_i32(cpu_NF, lhs, sub ? -imm : imm);
+        }
+        tcg_gen_mov_i32(cpu_ZF, cpu_NF);
+        if (sub) {
+            tcg_gen_setcondi_i32(TCG_COND_GEU, cpu_CF, lhs, imm);
+            tcg_gen_andc_i32(cpu_VF, lhs, cpu_NF);
+        } else {
+            tcg_gen_setcond_i32(TCG_COND_LTU, cpu_CF, cpu_NF, lhs);
+            tcg_gen_andc_i32(cpu_VF, cpu_NF, lhs);
+        }
+    }
+}
+
+static bool a64_use_imm_flags(const A64NZCV *f)
+{
+    TCGTemp *rhs = tcgv_i64_temp(f->rhs);
+
+    if (!a64_ir_opt || rhs->kind != TEMP_CONST ||
+        (uint64_t)rhs->val > INT32_MAX) {
+        return false;
+    }
+#ifdef TCG_TARGET_HAS_addsub_cv
+    /* Keep the single host arithmetic op with C/V outputs when available. */
+    if (f->cf || a64_use_addsub_cv(false, f->rhs)) {
+        return false;
+    }
+#endif
+    return true;
+}
+
 static void gen_ccmp_fallback(unsigned nzcv, TCGv_i32 failed, TCGv_i32 mask);
 
 static void a64_flush_nzcv(DisasContext *s)
@@ -1687,6 +1750,8 @@ static void a64_flush_nzcv(DisasContext *s)
     }
     if (f->kind == A64_NZCV_LOGIC) {
         gen_logic_CC(f->sf, a64_nzcv_result(f));
+    } else if (a64_use_imm_flags(f)) {
+        a64_flush_imm(f, tcgv_i64_temp(f->rhs)->val);
     } else if (!f->res) {
         /* CMP/CMN with no live result can use the original flag generator. */
         if (f->kind == A64_NZCV_SUB) {
@@ -2556,7 +2621,8 @@ static bool trans_CBZ(DisasContext *s, arg_cbz *a)
     DisasLabel match;
     TCGv_i64 tcg_cmp;
 
-    tcg_cmp = read_cpu_reg(s, a->rt, a->sf);
+    tcg_cmp = a64_ir_opt && a->sf ? cpu_reg(s, a->rt)
+                                  : read_cpu_reg(s, a->rt, a->sf);
     reset_btype(s);
 
     match = gen_disas_label(s);
@@ -2607,8 +2673,10 @@ static bool trans_B_cond(DisasContext *s, arg_B_cond *a)
         DisasLabel match = gen_disas_label(s);
         DisasCompare64 c;
 
-        /* A conditional compare must merge its flags on both exits. */
-        if (s->nzcv.kind != A64_NZCV_NONE && s->nzcv.failed) {
+        /* Both exits need NZCV. Reuse a single materialized flag instead
+         * of keeping the original operands live across writeback. */
+        if (s->nzcv.kind != A64_NZCV_NONE &&
+            (s->nzcv.failed || (a64_ir_opt && a->cond < 6))) {
             a64_flush_nzcv(s);
         }
         if (a64_compare_operands(s, &c, a->cond)) {
@@ -10881,6 +10949,16 @@ static bool do_xpac(DisasContext *s, int rd, NeonGenOne64OpEnvFn *fn)
 TRANS_FEAT(XPACI, aa64_pauth, do_xpac, a->rd, gen_helper_xpaci)
 TRANS_FEAT(XPACD, aa64_pauth, do_xpac, a->rd, gen_helper_xpacd)
 
+/*
+ * The final W write or flag calculation truncates the result. Only a
+ * nonzero LSR can shift high bits into the low word, since ASR extends
+ * its own sign bit and ROR uses an i32 rotate.
+ */
+static bool a64_shift_input_wide(bool sf, int st, int sa)
+{
+    return sf || (a64_ir_opt && (!sa || st != A64_SHIFT_TYPE_LSR));
+}
+
 static bool do_logic_reg(DisasContext *s, arg_logic_shift *a,
                          ArithTwoOp *fn, ArithTwoOp *inv_fn, bool setflags)
 {
@@ -10890,7 +10968,7 @@ static bool do_logic_reg(DisasContext *s, arg_logic_shift *a,
         return false;
     }
 
-    tcg_rm = read_cpu_reg(s, a->rm, a->sf);
+    tcg_rm = read_cpu_reg(s, a->rm, a64_shift_input_wide(a->sf, a->st, a->sa));
     if (a->sa) {
         shift_reg_imm(tcg_rm, tcg_rm, a->sf, a->st, a->sa);
     }
@@ -10991,10 +11069,14 @@ static inline bool do_addsub_reg(DisasContext *s, arg_addsub_shift *a,
         return false;
     }
 
-    /* Flag-setting ops already truncate both operands. A nonzero right
-     * shift still needs the narrow source before shifting. */
-    tcg_rn = read_cpu_reg(s, a->rn, a->sf || setflags);
-    tcg_rm = read_cpu_reg(s, a->rm, a->sf || (setflags && !a->sa));
+    /* Deferred flags need a snapshot even when Rd aliases Rn. */
+    if (a64_ir_opt && !setflags) {
+        tcg_rn = cpu_reg(s, a->rn);
+    } else {
+        tcg_rn = read_cpu_reg(s, a->rn, a->sf || setflags);
+    }
+    tcg_rm = read_cpu_reg(s, a->rm, (setflags && !a->sa) ||
+                          a64_shift_input_wide(a->sf, a->st, a->sa));
 
     shift_reg_imm(tcg_rm, tcg_rm, a->sf, a->st, a->sa);
 
@@ -13497,6 +13579,8 @@ static void aarch64_tr_tb_start(DisasContextBase *db, CPUState *cpu)
         const char *v = getenv("FASTQVM_A64_NZCV_FUSION");
 
         enabled = !v || *v != '0';
+        v = getenv("FASTQVM_A64_IR_OPT");
+        a64_ir_opt = !v || strcmp(v, "0") != 0;
     }
     s->nzcv_fusion = enabled;
     s->nzcv.kind = A64_NZCV_NONE;
