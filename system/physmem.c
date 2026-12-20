@@ -18,6 +18,9 @@
  */
 
 #include "qemu/osdep.h"
+#ifdef CONFIG_LINUX
+#include <sys/utsname.h>
+#endif
 #include "qemu/vphone-ev.h"
 #include "exec/page-vary.h"
 #include "qapi/error.h"
@@ -1839,6 +1842,41 @@ static void dirty_memory_extend(ram_addr_t new_ram_size)
     ram_list.num_dirty_blocks = new_num_blocks;
 }
 
+/*
+ * vphone-linux: Linux 6.11 to 7.1 build a udmabuf over a large folio wrongly: an entry of its
+ * table is a base page that names the folio's head page and the page's offset in it, and amdgpu's
+ * import binds the buffer's pages after the first to other pages, overwriting guest memory
+ * (fixed in 7.2 by 5bf888673e0d; reims-vgpu upstream issue 185). The GPU imports guest RAM through
+ * udmabuf from its memfd (run-vphone.sh, memory-backend-memfd), so on those kernels a file-backed
+ * RAM block is advised MADV_NOHUGEPAGE rather than MADV_HUGEPAGE, which shmem_enabled=advise would
+ * otherwise act on. VPHONE_RAM_NOHUGEPAGE=1 or 0 overrides the kernel check.
+ */
+static bool vphone_ram_nohugepage(void)
+{
+    static int on = -1;
+
+    if (on < 0) {
+        const char *e = getenv("VPHONE_RAM_NOHUGEPAGE");
+
+        if (e && *e) {
+            on = *e == '1';
+        } else {
+#ifdef CONFIG_LINUX
+            struct utsname u;
+            int major = 0, minor = 0;
+
+            on = uname(&u) == 0 &&
+                 sscanf(u.release, "%d.%d", &major, &minor) == 2 &&
+                 (major > 6 || (major == 6 && minor >= 11)) &&
+                 (major < 7 || (major == 7 && minor < 2));
+#else
+            on = 0;
+#endif
+        }
+    }
+    return on;
+}
+
 static void ram_block_add(RAMBlock *new_block, Error **errp)
 {
     const bool noreserve = qemu_ram_is_noreserve(new_block);
@@ -1966,7 +2004,9 @@ static void ram_block_add(RAMBlock *new_block, Error **errp)
 
     if (new_block->host) {
         qemu_ram_setup_dump(new_block->host, new_block->max_length);
-        qemu_madvise(new_block->host, new_block->max_length, QEMU_MADV_HUGEPAGE);
+        qemu_madvise(new_block->host, new_block->max_length,
+                     new_block->fd >= 0 && vphone_ram_nohugepage()
+                     ? QEMU_MADV_NOHUGEPAGE : QEMU_MADV_HUGEPAGE);
         /*
          * MADV_DONTFORK is also needed by KVM in absence of synchronous MMU
          */
