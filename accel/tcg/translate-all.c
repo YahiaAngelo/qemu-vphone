@@ -19,6 +19,7 @@
 
 #include "qemu/osdep.h"
 #include "qemu/vphone-ev.h"
+#include "qemu/timer.h"
 
 #include "trace.h"
 #include "tcg/tcg.h"
@@ -331,11 +332,11 @@ static void vtb_classify(TranslationBlock *tb, TCGTBCPUState s)
 TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
 {
     if (unlikely(vphone_ev_on)) {
-        uint64_t t0 = __builtin_ia32_rdtsc();
+        uint64_t t0 = cpu_get_host_ticks();
         TranslationBlock *tb = tb_gen_code_inner(cpu, s);
 
         vphone_ev(VEV_TB_GEN);
-        vphone_ev_add(VEV_TB_GEN_KCYC, (__builtin_ia32_rdtsc() - t0) / 1000);
+        vphone_ev_add(VEV_TB_GEN_KCYC, (cpu_get_host_ticks() - t0) / 1000);
         if (tb) {
             vtb_classify(tb, s);
             if ((s.cflags & CF_COUNT_MASK) == 1) {
