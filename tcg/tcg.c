@@ -1861,15 +1861,18 @@ void tcg_init(size_t tb_size, int splitwx, unsigned max_threads)
  * sure that TBs and code are on different cache lines.
  */
 /*
- * vphone-linux TB arena (Windows; VPHONE_TB_ARENA=0 turns it off, and so does
- * VPHONE_TB_RECYCLE): the TranslationBlock structures live in memory of their
+ * vphone-linux TB arena (VPHONE_TB_ARENA=0 turns it off): the
+ * TranslationBlock structures live in memory of their
  * own instead of in front of their code. A structure takes 320 bytes and an
  * average TB's code about 530, and the code buffer cannot pass 2 GiB (the
  * reach of a direct jump), so the buffer holds about 1.6 times the code
  * before it is full and every TB is flushed. The arena is reserved once,
- * committed in chunks as threads take them, and starts over with each flush.
+ * committed in chunks as threads take them (on POSIX hosts the kernel does it
+ * on first touch), and starts over with each flush.
  */
-#ifdef _WIN32
+#ifndef _WIN32
+#include <sys/mman.h>
+#endif
 #define VTA_CHUNK ((size_t)256 << 10)
 static char *vta_base;
 static size_t vta_size, vta_next;
@@ -1882,15 +1885,35 @@ static __thread bool vta_overflow;
 
 static void vta_init(void)
 {
-    const char *e = getenv("VPHONE_TB_ARENA"), *r = getenv("VPHONE_TB_RECYCLE");
+    const char *e = getenv("VPHONE_TB_ARENA");
     size_t size;
 
-    if (vta_base || (e && *e == '0') || (r && *r && *r != '0')) {
+    if (vta_base || (e && *e == '0')) {
         return;
     }
     size = ROUND_UP(tcg_code_capacity() / 4 * 3, VTA_CHUNK);
+#ifdef _WIN32
     vta_base = VirtualAlloc(NULL, size, MEM_RESERVE, PAGE_READWRITE);
+#else
+    vta_base = mmap(NULL, size, PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (vta_base == MAP_FAILED) {
+        vta_base = NULL;
+    } else {
+        qemu_madvise(vta_base, size, QEMU_MADV_HUGEPAGE);
+        qemu_madvise(vta_base, size, QEMU_MADV_DONTDUMP);
+    }
+#endif
     vta_size = vta_base ? size : 0;
+}
+
+static bool vta_commit(char *chunk)
+{
+#ifdef _WIN32
+    return VirtualAlloc(chunk, VTA_CHUNK, MEM_COMMIT, PAGE_READWRITE);
+#else
+    return true;
+#endif
 }
 
 static TranslationBlock *vta_alloc(TCGContext *s)
@@ -1920,8 +1943,7 @@ static TranslationBlock *vta_alloc(TCGContext *s)
         if (vta_cur + stride > vta_end) {
             size_t off = qatomic_fetch_add(&vta_next, (size_t)VTA_CHUNK);
 
-            if (off + VTA_CHUNK > vta_size ||
-                !VirtualAlloc(vta_base + off, VTA_CHUNK, MEM_COMMIT, PAGE_READWRITE)) {
+            if (off + VTA_CHUNK > vta_size || !vta_commit(vta_base + off)) {
                 return NULL;
             }
             vta_cur = vta_base + off;
@@ -1934,14 +1956,11 @@ static TranslationBlock *vta_alloc(TCGContext *s)
     vta_last_code = s->code_gen_ptr;
     return tb;
 }
-#endif
 
 /* The code of the TB being made did not fit its region: the next TB starts a new one. */
 void tcg_tb_alloc_overflowed(void)
 {
-#ifdef _WIN32
     vta_overflow = true;
-#endif
 }
 
 /* Give back a TB that lost the race to an identical one, with its code from @code on. */
@@ -1949,9 +1968,7 @@ void tcg_tb_alloc_undo(TCGContext *s, TranslationBlock *tb, void *code)
 {
     uintptr_t to = (uintptr_t)code;
 
-#ifdef _WIN32
     if (!vta_base)
-#endif
     {
         to -= ROUND_UP(sizeof(*tb), qemu_icache_linesize);
     }
@@ -1961,10 +1978,8 @@ void tcg_tb_alloc_undo(TCGContext *s, TranslationBlock *tb, void *code)
 /* Every TB is gone (a flush; no vCPU is translating): the arena starts over. */
 void tcg_tb_arena_reset(void)
 {
-#ifdef _WIN32
     qatomic_set(&vta_next, 0);
     qatomic_set(&vta_gen, vta_gen + 1);
-#endif
 }
 
 TranslationBlock *tcg_tb_alloc(TCGContext *s)
@@ -1973,11 +1988,9 @@ TranslationBlock *tcg_tb_alloc(TCGContext *s)
     TranslationBlock *tb;
     void *next;
 
-#ifdef _WIN32
     if (vta_base) {
         return vta_alloc(s);
     }
-#endif
  retry:
     tb = (void *)ROUND_UP((uintptr_t)s->code_gen_ptr, align);
     next = (void *)ROUND_UP((uintptr_t)(tb + 1), align);
@@ -1997,9 +2010,7 @@ void tcg_prologue_init(void)
     TCGContext *s = tcg_ctx;
     size_t prologue_size;
 
-#ifdef _WIN32
     vta_init();
-#endif
     s->code_ptr = s->code_gen_ptr;
     s->code_buf = s->code_gen_ptr;
     s->data_gen_ptr = NULL;
