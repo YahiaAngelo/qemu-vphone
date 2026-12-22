@@ -2155,7 +2155,7 @@ static int vphone_long_tb(DisasContext *s)
         int n = e && *e ? atoi(e) : 0;
         max = MIN(MAX(n, 0), TB_JMP_SIDE_SLOTS);
     }
-    if (!max || s->ss_active || vphone_ab("long_tb_off") ||
+    if (!max || s->ss_active ||
         (tb_cflags(s->base.tb) & (CF_USE_ICOUNT | CF_NO_GOTO_TB | CF_COUNT_MASK))) {
         return 0;
     }
