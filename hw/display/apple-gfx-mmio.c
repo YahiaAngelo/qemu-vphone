@@ -21,6 +21,10 @@
 #include "hw/irq.h"
 #include "apple-gfx.h"
 #include "trace.h"
+#include "migration/misc.h"
+#include "migration/vmstate.h"
+#include "system/runstate.h"
+#include "qemu/error-report.h"
 
 OBJECT_DECLARE_SIMPLE_TYPE(AppleGFXMMIOState, APPLE_GFX_MMIO)
 
@@ -36,6 +40,13 @@ struct AppleGFXMMIOState {
     /* log2 of the guest's page size; arm64 guests use 16 KiB pages */
     uint32_t guest_page_shift;
     bool process_isolation;
+
+    /* Snapshots; apple_gfx_mmio_suspend's comment */
+    NotifierWithReturn migration;
+    uint8_t *gfx_state, *iosfc_state;
+    uint32_t gfx_state_len, iosfc_state_len;
+    bool suspended;
+    bool loaded;            /* the state came from another QEMU */
 };
 
 /*
@@ -142,6 +153,11 @@ static void apple_gfx_mmio_raise_interrupt_cb(void *ctx, uint32_t vector)
                             raise_irq_bh, &s->irq_gfx);
 }
 
+static int apple_gfx_mmio_migration(NotifierWithReturn *n, MigrationEvent *e,
+                                    Error **errp);
+static void apple_gfx_mmio_run_state(void *opaque, bool running,
+                                     RunState state);
+
 static void apple_gfx_mmio_realize(DeviceState *dev, Error **errp)
 {
     AppleGFXMMIOState *s = APPLE_GFX_MMIO(dev);
@@ -165,7 +181,11 @@ static void apple_gfx_mmio_realize(DeviceState *dev, Error **errp)
         return;
     }
 
-    apple_gfx_mmio_create_iosurface_device(s, errp);
+    if (!apple_gfx_mmio_create_iosurface_device(s, errp)) {
+        return;
+    }
+    migration_add_notifier(&s->migration, apple_gfx_mmio_migration);
+    qemu_add_vm_change_state_handler(apple_gfx_mmio_run_state, s);
 }
 
 static void apple_gfx_mmio_init(Object *obj)
@@ -194,6 +214,143 @@ static void apple_gfx_mmio_reset(Object *obj, ResetType type)
     AppleGFXMMIOState *s = APPLE_GFX_MMIO(obj);
 
     rvg_device_reset(s->common.pgdev);
+}
+
+/*
+ * Snapshots. The library's save writes what the GPU holds back to the guest's
+ * memory and gives a small state; its resume makes everything again from both.
+ * So the save must come before the guest's memory is saved: at the start of an
+ * outgoing migration, which needs the guest stopped. When this guest is about
+ * to run again, the device goes on as it was; in a QEMU that loaded the state,
+ * it resumes from it then.
+ */
+static bool apple_gfx_mmio_suspend(AppleGFXMMIOState *s, Error **errp)
+{
+    RvgBytes gfx = { 0 }, iosfc = { 0 };
+    int64_t t0 = g_get_monotonic_time();
+    RvgStatus status;
+
+    if (s->suspended) {
+        return true;
+    }
+    rvg_device_pause(s->common.pgdev);
+    status = rvg_device_save_state(s->common.pgdev, &gfx);
+    if (status == RVG_OK) {
+        status = rvg_iosurface_device_suspend(s->pgiosfc, &iosfc);
+    }
+    if (status != RVG_OK) {
+        error_setg(errp, "apple-gfx: save: %s", rvg_status_message(status));
+        rvg_bytes_free(gfx);
+        rvg_device_unpause(s->common.pgdev);
+        return false;
+    }
+    g_free(s->gfx_state);
+    g_free(s->iosfc_state);
+    s->gfx_state = g_memdup2(gfx.data, gfx.length);
+    s->gfx_state_len = gfx.length;
+    s->iosfc_state = g_memdup2(iosfc.data, iosfc.length);
+    s->iosfc_state_len = iosfc.length;
+    rvg_bytes_free(gfx);
+    rvg_bytes_free(iosfc);
+    s->suspended = true;
+    info_report("apple-gfx: saved in %" PRId64 " ms",
+                (g_get_monotonic_time() - t0) / 1000);
+    return true;
+}
+
+static void apple_gfx_mmio_resume(AppleGFXMMIOState *s)
+{
+    RvgResumeError why = RVG_RESUME_ERROR_NONE;
+    int64_t t0 = g_get_monotonic_time();
+    RvgStatus status;
+
+    s->suspended = false;
+    if (!s->loaded) {
+        rvg_device_unpause(s->common.pgdev);
+        return;
+    }
+    /* This process's device has none of the guest's surfaces yet. */
+    s->loaded = false;
+    status = rvg_iosurface_device_resume(s->pgiosfc, s->iosfc_state,
+                                         s->iosfc_state_len);
+    if (status != RVG_OK) {
+        error_report("apple-gfx: IOSurface device's resume: %s",
+                     rvg_status_message(status));
+    }
+    status = rvg_device_will_resume(s->common.pgdev, s->gfx_state,
+                                    s->gfx_state_len, &why);
+    if (status != RVG_OK) {
+        error_report("apple-gfx: resume: %s (reason %" PRIu32 ")",
+                     rvg_status_message(status), why);
+        return;
+    }
+    rvg_device_did_resume(s->common.pgdev);
+    info_report("apple-gfx: resumed in %" PRId64 " ms",
+                (g_get_monotonic_time() - t0) / 1000);
+}
+
+static void apple_gfx_mmio_run_state(void *opaque, bool running, RunState state)
+{
+    AppleGFXMMIOState *s = opaque;
+
+    if (running && s->suspended) {
+        apple_gfx_mmio_resume(s);
+    }
+}
+
+static int apple_gfx_mmio_migration(NotifierWithReturn *n, MigrationEvent *e,
+                                    Error **errp)
+{
+    AppleGFXMMIOState *s = container_of(n, AppleGFXMMIOState, migration);
+
+    if (e->type != MIG_EVENT_PRECOPY_SETUP) {
+        return 0;
+    }
+    if (runstate_is_running()) {
+        error_setg(errp, "stop the guest before saving it: its graphics are "
+                   "saved first");
+        return -EBUSY;
+    }
+    return apple_gfx_mmio_suspend(s, errp) ? 0 : -EIO;
+}
+
+static int apple_gfx_mmio_post_load(void *opaque, int version_id)
+{
+    AppleGFXMMIOState *s = opaque;
+
+    s->suspended = true;
+    s->loaded = true;
+    return 0;
+}
+
+static const VMStateDescription vmstate_apple_gfx_mmio = {
+    .name = "apple-gfx-mmio",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .post_load = apple_gfx_mmio_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(gfx_state_len, AppleGFXMMIOState),
+        VMSTATE_VBUFFER_ALLOC_UINT32(gfx_state, AppleGFXMMIOState, 0, NULL,
+                                     gfx_state_len),
+        VMSTATE_UINT32(iosfc_state_len, AppleGFXMMIOState),
+        VMSTATE_VBUFFER_ALLOC_UINT32(iosfc_state, AppleGFXMMIOState, 0, NULL,
+                                     iosfc_state_len),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+/* Tries the pair without the rest of a snapshot: qom-set PATH x-suspend-resume true */
+static void apple_gfx_mmio_suspend_resume(Object *obj, bool value, Error **errp)
+{
+    AppleGFXMMIOState *s = APPLE_GFX_MMIO(obj);
+    bool running = runstate_is_running();
+
+    if (running) {
+        vm_stop(RUN_STATE_PAUSED);
+    }
+    if (apple_gfx_mmio_suspend(s, errp) && running) {
+        vm_start();
+    }
 }
 
 static const Property apple_gfx_mmio_properties[] = {
@@ -235,8 +392,11 @@ static void apple_gfx_mmio_class_init(ObjectClass *klass, const void *data)
     rc->phases.hold = apple_gfx_mmio_reset;
     dc->hotpluggable = false;
     dc->realize = apple_gfx_mmio_realize;
+    dc->vmsd = &vmstate_apple_gfx_mmio;
 
     device_class_set_props(dc, apple_gfx_mmio_properties);
+    object_class_property_add_bool(klass, "x-suspend-resume", NULL,
+                                   apple_gfx_mmio_suspend_resume);
 }
 
 static const TypeInfo apple_gfx_mmio_types[] = {

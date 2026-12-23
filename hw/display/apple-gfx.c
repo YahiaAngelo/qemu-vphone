@@ -23,7 +23,6 @@
 #include "qapi/error.h"
 #include "qapi/qapi-commands-ui.h"
 #include "system/address-spaces.h"
-#include "migration/blocker.h"
 #include "system/memory.h"
 #include "system/ramblock.h"
 #include "system/runstate.h"
@@ -40,7 +39,6 @@ static const AppleGFXDisplayMode apple_gfx_default_modes[] = {
     { 1280, 1024, 60 },
 };
 
-static Error *apple_gfx_mig_blocker;
 static uint32_t next_pgdisplay_serial_num = 1;
 
 /* ------ Rendering and frame management ------ */
@@ -590,11 +588,6 @@ void apple_gfx_common_init(Object *obj, AppleGFXState *s, const char *obj_name)
      * (cputlb.c), so under them the accesses stay one at a time.
      */
     memory_region_enable_lockless_io(&s->iomem_gfx);
-
-    /*
-     * TODO: reims-vgpu can suspend and resume the device
-     * (rvg_device_will_suspend and the rest): integrate it!
-     */
 }
 
 typedef struct AppleGFXMemoryWalk {
@@ -1039,14 +1032,6 @@ bool apple_gfx_common_realize(AppleGFXState *s, DeviceState *dev,
         error_setg(errp, "apple-gfx: pixels-per-inch requires display-modes "
                    "and a density between 1 and 65535");
         return false;
-    }
-
-    if (apple_gfx_mig_blocker == NULL) {
-        error_setg(&apple_gfx_mig_blocker,
-                  "Migration state blocked by apple-gfx display device");
-        if (migrate_add_blocker(&apple_gfx_mig_blocker, errp) < 0) {
-            return false;
-        }
     }
 
     /* The library copies the ranges, and duplicates the files' descriptors. */

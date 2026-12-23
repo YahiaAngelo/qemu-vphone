@@ -390,6 +390,23 @@ static void create_vpiop(VResearchMachineState *vms)
 #define IMPDEF_MAX_CPUS 64
 
 static uint64_t impdef_val[IMPDEF_MAX_CPUS][8][16][8];
+
+static const VMStateDescription vmstate_impdef = {
+    .name = "vresearch101/impdef-registers",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        {
+            .name = "impdef_val",
+            .version_id = 1,
+            .size = sizeof(impdef_val),
+            .info = &vmstate_info_buffer,
+            .flags = VMS_BUFFER,
+            .offset = 0,
+        },
+        VMSTATE_END_OF_LIST()
+    },
+};
 static DECLARE_BITMAP(impdef_seen, 8 * 16 * 8);
 
 static uint64_t *impdef_slot(CPUARMState *env, const ARMCPRegInfo *ri)
@@ -1334,6 +1351,7 @@ static void mach_vresearch_init(MachineState *machine)
     create_gic_msi(vms);
     create_bdif(vms);
     create_pvpanic(vms);
+    vmstate_register(NULL, 0, &vmstate_impdef, impdef_val);
     create_aes(vms);
     /*
      * Before the firmware, scratch and cfg RAM are mapped: apple-gfx hands the

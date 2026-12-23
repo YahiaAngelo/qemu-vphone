@@ -27,13 +27,14 @@
 #include "hw/virtio/virtio-pci.h"
 #include "hw/virtio/vhost-vsock-common.h"
 #include "hw/qdev-properties.h"
-#include "migration/blocker.h"
+#include "migration/vmstate.h"
 #include "qemu/error-report.h"
 #include "qemu/iov.h"
 #include "qemu/main-loop.h"
 #include "qemu/module.h"
 #include "qemu/sockets.h"
 #include "qemu/cutils.h"
+#include "system/runstate.h"
 #include "system/system.h"
 #include "qemu/timer.h"
 #include "qom/object.h"
@@ -84,7 +85,8 @@ struct VirtIOVsockUds {
     QEMUTimer *credit_timer;
     uint8_t bounce[BOUNCE_LEN];
     int debug;
-    Error *migration_blocker;
+    VMChangeStateEntry *vmstate_entry;
+    bool restored;          /* tell the guest its connections are gone once it runs */
     Notifier exit_notifier;
 };
 
@@ -794,6 +796,50 @@ static void close_all(VirtIOVsockUds *s)
     }
 }
 
+/*
+ * The host's ends of the connections do not survive a restore. The guest
+ * learns that from the event the specification has for it, resets its
+ * sockets and goes on listening.
+ */
+static void send_transport_reset(VirtIOVsockUds *s)
+{
+    struct virtio_vsock_event event = {
+        .id = cpu_to_le32(VIRTIO_VSOCK_EVENT_TRANSPORT_RESET),
+    };
+    VirtQueueElement *elem = virtqueue_pop(s->event_vq, sizeof(*elem));
+
+    if (!elem) {
+        warn_report("virtio-vsock-uds: no buffer to tell the guest of the restore");
+        return;
+    }
+    if (iov_from_buf(elem->in_sg, elem->in_num, 0, &event,
+                     sizeof(event)) != sizeof(event)) {
+        virtqueue_detach_element(s->event_vq, elem, 0);
+    } else {
+        virtqueue_push(s->event_vq, elem, sizeof(event));
+        virtio_notify(VIRTIO_DEVICE(s), s->event_vq);
+    }
+    g_free(elem);
+}
+
+static void vsock_uds_run_state(void *opaque, bool running, RunState state)
+{
+    VirtIOVsockUds *s = opaque;
+
+    if (running && s->restored) {
+        s->restored = false;
+        send_transport_reset(s);
+    }
+}
+
+static int vsock_uds_post_load(void *opaque, int version_id)
+{
+    VirtIOVsockUds *s = opaque;
+
+    s->restored = virtio_queue_get_addr(VIRTIO_DEVICE(s), 2) != 0;
+    return 0;
+}
+
 static void vsock_uds_reset(VirtIODevice *vdev)
 {
     VirtIOVsockUds *s = VIRTIO_VSOCK_UDS(vdev);
@@ -882,10 +928,7 @@ static void vsock_uds_realize(DeviceState *dev, Error **errp)
     s->exit_notifier.notify = vsock_uds_exit;
     qemu_add_exit_notifier(&s->exit_notifier);
 
-    error_setg(&s->migration_blocker, "virtio-vsock-uds does not migrate");
-    if (migrate_add_blocker(&s->migration_blocker, errp) < 0) {
-        return;
-    }
+    s->vmstate_entry = qemu_add_vm_change_state_handler(vsock_uds_run_state, s);
 }
 
 static void vsock_uds_unrealize(DeviceState *dev)
@@ -893,7 +936,7 @@ static void vsock_uds_unrealize(DeviceState *dev)
     VirtIODevice *vdev = VIRTIO_DEVICE(dev);
     VirtIOVsockUds *s = VIRTIO_VSOCK_UDS(dev);
 
-    migrate_del_blocker(&s->migration_blocker);
+    qemu_del_vm_change_state_handler(s->vmstate_entry);
     qemu_remove_exit_notifier(&s->exit_notifier);
     close_all(s);
     g_hash_table_destroy(s->conns);
@@ -911,7 +954,13 @@ static void vsock_uds_unrealize(DeviceState *dev)
 
 static const VMStateDescription vmstate_vsock_uds = {
     .name = "virtio-vsock-uds",
-    .unmigratable = 1,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .post_load = vsock_uds_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_VIRTIO_DEVICE,
+        VMSTATE_END_OF_LIST()
+    },
 };
 
 static const Property vsock_uds_properties[] = {

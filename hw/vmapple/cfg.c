@@ -12,6 +12,7 @@
 #include "qemu/osdep.h"
 #include "hw/vmapple/vmapple.h"
 #include "hw/sysbus.h"
+#include "migration/vmstate.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "qapi/error.h"
@@ -169,6 +170,16 @@ static const Property vmapple_cfg_properties[] = {
     DEFINE_PROP_STRING("soc_name", VMAppleCfgState, soc_name),
 };
 
+static const VMStateDescription vmstate_vmapple_cfg = {
+    .name = "vmapple-cfg",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BUFFER_UNSAFE(cfg, VMAppleCfgState, 0, sizeof(VMAppleCfg)),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static void vmapple_cfg_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
@@ -176,6 +187,7 @@ static void vmapple_cfg_class_init(ObjectClass *klass, const void *data)
 
     dc->realize = vmapple_cfg_realize;
     dc->desc = "VMApple Configuration Region";
+    dc->vmsd = &vmstate_vmapple_cfg;
     device_class_set_props(dc, vmapple_cfg_properties);
     rc->phases.hold = vmapple_cfg_reset;
 }

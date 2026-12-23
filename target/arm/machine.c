@@ -1043,6 +1043,32 @@ static int cpu_post_load(void *opaque, int version_id)
     return 0;
 }
 
+static bool apple_needed(void *opaque)
+{
+    ARMCPU *cpu = opaque;
+
+    return arm_feature(&cpu->env, ARM_FEATURE_GXF);
+}
+
+/*
+ * Apple's registers. Most are ARM_CP_NO_RAW or are held in more than one
+ * field, so the cpreg list does not carry them all; these are plain numbers.
+ */
+static const VMStateDescription vmstate_apple = {
+    .name = "cpu/apple",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = apple_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BUFFER_UNSAFE(env.gxf, ARMCPU, 0, sizeof_field(CPUARMState, gxf)),
+        VMSTATE_BUFFER_UNSAFE(env.sprr, ARMCPU, 0, sizeof_field(CPUARMState, sprr)),
+        VMSTATE_UINT64(env.cp15.vmsa_lock_el1, ARMCPU),
+        VMSTATE_UINT64(env.cp15.apctl_el1, ARMCPU),
+        VMSTATE_UINT64(env.cp15.apcfg_el1, ARMCPU),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 const VMStateDescription vmstate_arm_cpu = {
     .name = "cpu",
     .version_id = 22,
@@ -1119,6 +1145,7 @@ const VMStateDescription vmstate_arm_cpu = {
         &vmstate_serror,
         &vmstate_irq_line_state,
         &vmstate_wfxt_timer,
+        &vmstate_apple,
         NULL
     }
 };

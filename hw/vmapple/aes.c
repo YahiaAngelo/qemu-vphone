@@ -559,10 +559,39 @@ static void aes_init(Object *obj)
     s->as = &address_space_memory;
 }
 
+static const VMStateDescription vmstate_aes = {
+    .name = "vmapple-aes",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(status, AESState),
+        VMSTATE_UINT32(q_status, AESState),
+        VMSTATE_UINT32(irq_status, AESState),
+        VMSTATE_UINT32(irq_enable, AESState),
+        VMSTATE_UINT32(watermark, AESState),
+        VMSTATE_UINT32(flag_info, AESState),
+        VMSTATE_UINT32_ARRAY(fifo, AESState, MAX_FIFO_SIZE),
+        VMSTATE_UINT32(fifo_idx, AESState),
+        VMSTATE_UINT32(key[0].key_len, AESState),
+        VMSTATE_UINT8_ARRAY(key[0].key, AESState, 32),
+        VMSTATE_UINT32(key[1].key_len, AESState),
+        VMSTATE_UINT8_ARRAY(key[1].key, AESState, 32),
+        VMSTATE_UINT32_ARRAY(iv[0].iv, AESState, 4),
+        VMSTATE_UINT32_ARRAY(iv[1].iv, AESState, 4),
+        VMSTATE_UINT32_ARRAY(iv[2].iv, AESState, 4),
+        VMSTATE_UINT32_ARRAY(iv[3].iv, AESState, 4),
+        VMSTATE_BOOL(is_encrypt, AESState),
+        VMSTATE_UINT32(block_mode, AESState),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static void aes_class_init(ObjectClass *klass, const void *data)
 {
+    DeviceClass *dc = DEVICE_CLASS(klass);
     ResettableClass *rc = RESETTABLE_CLASS(klass);
 
+    dc->vmsd = &vmstate_aes;
     rc->phases.hold = aes_reset;
 }
 

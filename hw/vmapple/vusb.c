@@ -59,6 +59,7 @@
 #include "qemu/bswap.h"
 #include "hw/irq.h"
 #include "hw/sysbus.h"
+#include "migration/vmstate.h"
 #include "hw/qdev-properties.h"
 #include "hw/qdev-properties-system.h"
 #include "chardev/char-fe.h"
@@ -517,6 +518,33 @@ static const Property vusb_properties[] = {
     DEFINE_PROP_BOOL("test-enum", VUSBState, test_enum, false),
 };
 
+/* The host's messages are not saved: its end of the link is a new connection after a restore. */
+static const VMStateDescription vmstate_vusb_queue = {
+    .name = "vmapple-vusb/queue",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT64(request, VUSBQueue),
+        VMSTATE_BOOL(done, VUSBQueue),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static const VMStateDescription vmstate_vusb = {
+    .name = "vmapple-vusb",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(reset, VUSBState),
+        VMSTATE_UINT32(driver_status, VUSBState),
+        VMSTATE_UINT32(queue_sel, VUSBState),
+        VMSTATE_STRUCT_ARRAY(queues, VUSBState, VUSB_QUEUES, 1,
+                             vmstate_vusb_queue, VUSBQueue),
+        VMSTATE_BOOL(alt_active, VUSBState),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static void vusb_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
@@ -524,6 +552,7 @@ static void vusb_class_init(ObjectClass *klass, const void *data)
     device_class_set_legacy_reset(dc, vusb_reset);
     device_class_set_props(dc, vusb_properties);
     dc->realize = vusb_realize;
+    dc->vmsd = &vmstate_vusb;
     dc->desc = "vresearch101 virtual USB device controller";
 }
 
