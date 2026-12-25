@@ -13516,8 +13516,12 @@ static void aarch64_tr_init_disas_context(DisasContextBase *dcbase,
     dc->ata[1] = EX_TBFLAG_A64(tb_flags, ATA0);
     dc->mte_active[0] = EX_TBFLAG_A64(tb_flags, MTE_ACTIVE);
     dc->mte_active[1] = EX_TBFLAG_A64(tb_flags, MTE0_ACTIVE);
-    tcg_debug_assert(arm_is_guarded(env) == arm_mmu_idx_is_guarded(dc->mmu_idx));
-    dc->guarded = dc->gxf_active && arm_is_guarded(env);
+    /*
+     * From the TB's flags, not the CPU's state, which is another's when a TB is made ahead. Do not assert
+     * here that they agree: without debugging, that lets the compiler read the CPU's state instead.
+     */
+    dc->guarded = dc->gxf_active &&
+                  (dc->user ? arm_is_guarded(env) : arm_mmu_idx_is_guarded(dc->mmu_idx));
     dc->pstate_sm = EX_TBFLAG_A64(tb_flags, PSTATE_SM);
     dc->pstate_za = EX_TBFLAG_A64(tb_flags, PSTATE_ZA);
     dc->sme_trap_nonstreaming = EX_TBFLAG_A64(tb_flags, SME_TRAP_NONSTREAMING);
