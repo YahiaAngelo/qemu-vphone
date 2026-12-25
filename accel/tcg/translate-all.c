@@ -24,6 +24,7 @@
 #include "trace.h"
 #include "tcg/tcg.h"
 #include "tb-internal.h"
+#include "warm.h"
 #include "exec/tb-flush.h"
 #include "qemu/cacheinfo.h"
 #include "qemu/target-info.h"
@@ -350,17 +351,22 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
 
 static TranslationBlock *tb_gen_code_inner(CPUState *cpu, TCGTBCPUState s)
 {
+    void *host_pc;
+    tb_page_addr_t phys_pc = get_page_addr_code_hostp(cpu_env(cpu), s.pc, &host_pc);
+
+    return tb_gen_code_at(cpu, s, phys_pc, host_pc);
+}
+
+TranslationBlock *tb_gen_code_at(CPUState *cpu, TCGTBCPUState s, tb_page_addr_t phys_pc, void *host_pc)
+{
     CPUArchState *env = cpu_env(cpu);
     TranslationBlock *tb, *existing_tb;
-    tb_page_addr_t phys_pc, phys_p2;
+    tb_page_addr_t phys_p2;
     tcg_insn_unit *gen_code_buf;
     int gen_code_size, search_size, max_insns;
     int64_t ti;
-    void *host_pc;
 
     qemu_thread_jit_write();
-
-    phys_pc = get_page_addr_code_hostp(env, s.pc, &host_pc);
 
     if (phys_pc == -1) {
         /* Generate a one-shot TB with 1 insn in it */
@@ -623,6 +629,9 @@ static TranslationBlock *tb_gen_code_inner(CPUState *cpu, TCGTBCPUState s)
         tcg_tb_alloc_undo(tcg_ctx, tb, gen_code_buf);
         tcg_tb_remove(tb);
         return existing_tb;
+    }
+    if (unlikely(warm_log_fd >= 0) && current_cpu) {
+        warm_log(cpu, tb, s.pc, host_pc);
     }
     return tb;
 }

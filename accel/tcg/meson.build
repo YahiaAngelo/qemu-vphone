@@ -26,5 +26,6 @@ system_ss.add(files(
   'tcg-accel-ops-icount.c',
   'tcg-accel-ops-mttcg.c',
   'tcg-accel-ops-rr.c',
+  'warm.c',
   'watchpoint.c',
 ))

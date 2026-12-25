@@ -43,6 +43,7 @@
 #include "accel/accel-cpu-ops.h"
 #include "accel/tcg/cpu-ops.h"
 #include "internal-common.h"
+#include "warm.h"
 
 
 struct TCGState {
@@ -143,7 +144,7 @@ static int tcg_init_machine(AccelState *as, MachineState *ms)
 
     page_init();
     tb_htable_init();
-    tcg_init(s->tb_size * MiB, s->splitwx_enabled, max_threads);
+    tcg_init(s->tb_size * MiB, s->splitwx_enabled, max_threads + warm_init());
 
 #if defined(CONFIG_SOFTMMU)
     /*
